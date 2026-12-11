@@ -211,24 +211,75 @@ __global__ void BinaryMatcherWithSharedMem64BitOptimized(
     }
 }
 
-int main()
+static void PrintUsage(const char* programName)
 {
-    const size_t countOfQueryDescriptors = BLOCK_SIZE * 5000;
-    const size_t countOfTrainDescriptors = BLOCK_SIZE * 5000;
+    std::cerr << "Usage: " << programName << " [N]\n"
+              << "       " << programName << " --header\n"
+              << "  N: number of query and train descriptors, a positive multiple of " << BLOCK_SIZE
+              << " (default 160000)\n"
+              << "  --header: print the table header and exit\n";
+}
+
+static void PrintHeader()
+{
+    std::cout << "| N | Naive (ms) | Shared (ms) | Shared 64-bit (ms) | Shared 64-bit opt. (ms) | OpenCV GPU (ms) "
+                 "| Mismatches naive / shared / 64 / 64 opt. |\n"
+              << "|---|---|---|---|---|---|---|" << std::endl;
+}
+
+int main(int argc, char** argv)
+{
+    size_t numberOfDescriptors = 160000;
+
+    if(argc > 2)
+    {
+        PrintUsage(argv[0]);
+        return 1;
+    }
+
+    if(argc == 2)
+    {
+        const std::string argument = argv[1];
+
+        if(argument == "--header")
+        {
+            PrintHeader();
+            return 0;
+        }
+
+        size_t parsedLength = 0;
+        try
+        {
+            numberOfDescriptors = std::stoull(argument, &parsedLength);
+        }
+        catch(const std::exception&)
+        {
+            parsedLength = 0;
+        }
+
+        if(parsedLength == 0 || parsedLength != argument.size() || argument[0] == '-' ||
+           numberOfDescriptors == 0 || numberOfDescriptors % BLOCK_SIZE != 0)
+        {
+            std::cerr << "Invalid N: " << argument << "\n";
+            PrintUsage(argv[0]);
+            return 1;
+        }
+    }
+
+    const size_t countOfQueryDescriptors = numberOfDescriptors;
+    const size_t countOfTrainDescriptors = numberOfDescriptors;
     const size_t descriptorSizeUint64 = 8;
     const size_t sizeOfOneDescriptor = descriptorSizeUint64 * sizeof(uint64_t);
     const size_t numberOfRuns = 10;
 
-    uint64_t* queryDescriptors = new uint64_t[countOfQueryDescriptors * sizeOfOneDescriptor];
-    uint64_t* trainDescriptors = new uint64_t[countOfTrainDescriptors * sizeOfOneDescriptor];
-    
-    uint32_t* matchesCPU = new uint32_t[countOfQueryDescriptors];
+    uint64_t* queryDescriptors = new uint64_t[countOfQueryDescriptors * descriptorSizeUint64];
+    uint64_t* trainDescriptors = new uint64_t[countOfTrainDescriptors * descriptorSizeUint64];
+
     uint32_t* matchesNaive = new uint32_t[countOfQueryDescriptors];
     uint32_t* matchesSharedMem = new uint32_t[countOfQueryDescriptors];
     uint32_t* matchesSharedMem64Bit = new uint32_t[countOfQueryDescriptors];
     uint32_t* matchesSharedMem64BitOptimized = new uint32_t[countOfQueryDescriptors];
 
-    uint16_t* distancesCPU = new uint16_t[countOfQueryDescriptors];
     uint16_t* distancesNaive = new uint16_t[countOfQueryDescriptors];
     uint16_t* distancesSharedMem = new uint16_t[countOfQueryDescriptors];
     uint16_t* distancesSharedMem64Bit = new uint16_t[countOfQueryDescriptors];
@@ -236,11 +287,11 @@ int main()
 
     // Fill in descriptors
     srand(36);
-    for (int i = 0; i < sizeOfOneDescriptor * countOfQueryDescriptors; ++i) 
+    for (size_t i = 0; i < sizeOfOneDescriptor * countOfQueryDescriptors; ++i)
     {
 		reinterpret_cast<uint8_t*>(queryDescriptors)[i] = static_cast<uint8_t>(rand());
     }
-    for (int i = 0; i < sizeOfOneDescriptor * countOfTrainDescriptors; ++i) 
+    for (size_t i = 0; i < sizeOfOneDescriptor * countOfTrainDescriptors; ++i)
     {
 		reinterpret_cast<uint8_t*>(trainDescriptors)[i] = static_cast<uint8_t>(rand());
     }
@@ -261,6 +312,11 @@ int main()
     cudaEventCreate(&start);
     cudaEventCreate(&stop);
     float milliseconds = 0;
+    float naiveMs = 0;
+    float sharedMemMs = 0;
+    float sharedMem64BitMs = 0;
+    float sharedMem64BitOptimizedMs = 0;
+    float openCVGPUMs = 0;
 
     // Run the naive kernel
     // Warm-up
@@ -282,7 +338,7 @@ int main()
     cudaEventSynchronize(stop);
     cudaEventElapsedTime(&milliseconds, start, stop);
 
-    std::cout << "Time to run naive kernel : " << std::setprecision(10) << milliseconds / numberOfRuns << " ms" << std::endl;
+    naiveMs = milliseconds / numberOfRuns;
 
     cudaMemcpy(matchesNaive, deviceMatches, countOfQueryDescriptors * sizeof(uint32_t), cudaMemcpyDeviceToHost);
     cudaMemcpy(distancesNaive, deviceDistances, countOfQueryDescriptors * sizeof(uint16_t), cudaMemcpyDeviceToHost);
@@ -311,7 +367,7 @@ int main()
     milliseconds = 0;
     cudaEventElapsedTime(&milliseconds, start, stop);
 
-    std::cout << "Time to run shared memory kernel : " << std::setprecision(10) << milliseconds / numberOfRuns << " ms" << std::endl;
+    sharedMemMs = milliseconds / numberOfRuns;
 
     cudaMemcpy(matchesSharedMem, deviceMatches, countOfQueryDescriptors * sizeof(uint32_t), cudaMemcpyDeviceToHost);
     cudaMemcpy(distancesSharedMem, deviceDistances, countOfQueryDescriptors * sizeof(uint16_t), cudaMemcpyDeviceToHost);
@@ -340,7 +396,7 @@ int main()
     milliseconds = 0;
     cudaEventElapsedTime(&milliseconds, start, stop);
 
-    std::cout << "Time to run shared memory 64 Bit kernel : " << std::setprecision(10) << milliseconds / numberOfRuns << " ms" << std::endl;
+    sharedMem64BitMs = milliseconds / numberOfRuns;
 
     cudaMemcpy(matchesSharedMem64Bit, deviceMatches, countOfQueryDescriptors * sizeof(uint32_t), cudaMemcpyDeviceToHost);
     cudaMemcpy(distancesSharedMem64Bit, deviceDistances, countOfQueryDescriptors * sizeof(uint16_t), cudaMemcpyDeviceToHost);
@@ -369,7 +425,7 @@ int main()
     milliseconds = 0;
     cudaEventElapsedTime(&milliseconds, start, stop);
 
-    std::cout << "Time to run shared memory 64 Bit Optimized kernel : " << std::setprecision(10) << milliseconds / numberOfRuns << " ms" << std::endl;
+    sharedMem64BitOptimizedMs = milliseconds / numberOfRuns;
 
     cudaMemcpy(matchesSharedMem64BitOptimized, deviceMatches, countOfQueryDescriptors * sizeof(uint32_t), cudaMemcpyDeviceToHost);
     cudaMemcpy(distancesSharedMem64BitOptimized, deviceDistances, countOfQueryDescriptors * sizeof(uint16_t), cudaMemcpyDeviceToHost);
@@ -406,76 +462,59 @@ int main()
     milliseconds = 0;
     cudaEventElapsedTime(&milliseconds, start, stop);
 
-    std::cout << "Time to run OpenCV GPU matcher (matchAsync) : " << std::setprecision(10) << milliseconds / numberOfRuns << " ms" << std::endl;
+    openCVGPUMs = milliseconds / numberOfRuns;
 
     openCVGPUMatcher->matchConvert(openCVGPUMatchesDevice, openCVGPUMatches);
 
     openCVMatcher->match(queryMat, trainMat, openCVCPUMatches);
 
     // Compare results with ground-truth
-    for(int i = 0; i < countOfQueryDescriptors; i++)
+    size_t mismatchesNaive = 0;
+    size_t mismatchesSharedMem = 0;
+    size_t mismatchesSharedMem64Bit = 0;
+    size_t mismatchesSharedMem64BitOptimized = 0;
+
+    for(size_t i = 0; i < countOfQueryDescriptors; i++)
     {
-        if(matchesNaive[i] != openCVCPUMatches[i].trainIdx)
-        {
-            std::cout   << "queryIdx = " << i
-                        << " matchesNaive[i] := " << matchesNaive[i] 
-                        << " distance := " << distancesNaive[i] 
-                        << " and openCVCPUMatches[i].trainIdx = " << openCVCPUMatches[i].trainIdx
-                        << " distance = " << openCVCPUMatches[i].distance
-                        << " do not match!" << std::endl;
-        }
-        
-        if(matchesSharedMem[i] != openCVCPUMatches[i].trainIdx)
-        {
-            std::cout   << "queryIdx = " << i
-                        << " matchesSharedMem[i] := " << matchesSharedMem[i] 
-                        << " distance := " << distancesSharedMem[i] 
-                        << " and openCVCPUMatches[i].trainIdx = " << openCVCPUMatches[i].trainIdx
-                        << " distance = " << openCVCPUMatches[i].distance
-                        << " do not match!" << std::endl;
-        }
+        const uint32_t expected = static_cast<uint32_t>(openCVCPUMatches[i].trainIdx);
 
-        if(matchesSharedMem64Bit[i] != openCVCPUMatches[i].trainIdx)
-        {
-            std::cout   << "queryIdx = " << i
-                        << " matchesSharedMem64Bit[i] := " << matchesSharedMem64Bit[i] 
-                        << " distance := " << distancesSharedMem64Bit[i] 
-                        << " and openCVCPUMatches[i].trainIdx = " << openCVCPUMatches[i].trainIdx
-                        << " distance = " << openCVCPUMatches[i].distance
-                        << " do not match!" << std::endl;
-        }
-
-        if(matchesSharedMem64BitOptimized[i] != openCVCPUMatches[i].trainIdx)
-        {
-            std::cout   << "queryIdx = " << i
-                        << " matchesSharedMem64BitOptimized[i] := " << matchesSharedMem64BitOptimized[i] 
-                        << " distance := " << distancesSharedMem64BitOptimized[i] 
-                        << " and openCVCPUMatches[i].trainIdx = " << openCVCPUMatches[i].trainIdx
-                        << " distance = " << openCVCPUMatches[i].distance
-                        << " do not match!" << std::endl;
-        }
+        if(matchesNaive[i] != expected) mismatchesNaive++;
+        if(matchesSharedMem[i] != expected) mismatchesSharedMem++;
+        if(matchesSharedMem64Bit[i] != expected) mismatchesSharedMem64Bit++;
+        if(matchesSharedMem64BitOptimized[i] != expected) mismatchesSharedMem64BitOptimized++;
     }
 
+    std::cout << std::fixed << std::setprecision(2)
+              << "| " << countOfQueryDescriptors
+              << " | " << naiveMs
+              << " | " << sharedMemMs
+              << " | " << sharedMem64BitMs
+              << " | " << sharedMem64BitOptimizedMs
+              << " | " << openCVGPUMs
+              << " | " << mismatchesNaive << " / " << mismatchesSharedMem
+              << " / " << mismatchesSharedMem64Bit << " / " << mismatchesSharedMem64BitOptimized
+              << " |" << std::endl;
+
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
 
     cudaFree(deviceQueryDescriptors);
     cudaFree(deviceTrainDescriptors);
     cudaFree(deviceMatches);
     cudaFree(deviceDistances);
 
-    delete queryDescriptors;
-    delete trainDescriptors;
+    delete[] queryDescriptors;
+    delete[] trainDescriptors;
     
-    delete matchesCPU;
-    delete matchesNaive;
-    delete matchesSharedMem;
-    delete matchesSharedMem64Bit;
-    delete matchesSharedMem64BitOptimized;
+    delete[] matchesNaive;
+    delete[] matchesSharedMem;
+    delete[] matchesSharedMem64Bit;
+    delete[] matchesSharedMem64BitOptimized;
 
-    delete distancesCPU;
-    delete distancesNaive;
-    delete distancesSharedMem;
-    delete distancesSharedMem64Bit;
-    delete distancesSharedMem64BitOptimized;
+    delete[] distancesNaive;
+    delete[] distancesSharedMem;
+    delete[] distancesSharedMem64Bit;
+    delete[] distancesSharedMem64BitOptimized;
     
     return 0;
 }
