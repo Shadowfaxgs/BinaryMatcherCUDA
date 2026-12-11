@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <ostream>
@@ -127,6 +128,14 @@ void ExpectSameMatches(const std::vector<Match>& actual, const std::vector<Match
 // Parameters: kernel, query count, train count.
 class MatcherKernelTest : public ::testing::TestWithParam<std::tuple<MatcherKernel, size_t, size_t>>
 {
+protected:
+    void SetUp() override
+    {
+        if(!IsKernelSupported(std::get<0>(GetParam())))
+        {
+            GTEST_SKIP() << ToString(std::get<0>(GetParam())) << " is not supported on this GPU";
+        }
+    }
 };
 
 TEST_P(MatcherKernelTest, MatchesCpuReferenceOnRandomDescriptors)
@@ -189,6 +198,35 @@ TEST_P(MatcherKernelTest, TiesGoToLowestTrainIndex)
     }
 }
 
+TEST_P(MatcherKernelTest, HandlesMinimumAndMaximumDistances)
+{
+    const MatcherKernel kernel = std::get<0>(GetParam());
+    const size_t queryCount = std::get<1>(GetParam());
+    const size_t trainCount = std::get<2>(GetParam());
+
+    // Queries alternate between all-zero and all-one descriptors. The train set holds only all-zero descriptors,
+    // except the last one, which is all ones. So all-zero queries match train 0 at distance 0, and all-one
+    // queries match the last train descriptor at distance 0, while every other train is at the maximum, 512.
+    std::vector<uint64_t> query;
+    for(size_t i = 0; i < queryCount; ++i)
+    {
+        query.insert(query.end(), kWordsPerDescriptor, i % 2 == 0 ? 0 : ~0ULL);
+    }
+    std::vector<uint64_t> train(trainCount * kWordsPerDescriptor, 0);
+    std::fill(train.end() - kWordsPerDescriptor, train.end(), ~0ULL);
+
+    ExpectSameMatches(MatchOnGpu(kernel, query, train), MatchOnCpu(query, train));
+
+    // With only all-zero train descriptors, all-one queries are at the maximum distance from everything.
+    std::fill(train.begin(), train.end(), 0);
+    const std::vector<Match> matches = MatchOnGpu(kernel, query, train);
+    for(size_t i = 1; i < queryCount; i += 2)
+    {
+        EXPECT_EQ(matches[i].distance, kWordsPerDescriptor * 64) << "query " << i;
+        EXPECT_EQ(matches[i].trainIndex, 0u) << "query " << i;
+    }
+}
+
 std::string KernelTestName(const ::testing::TestParamInfo<MatcherKernelTest::ParamType>& info)
 {
     return std::string(ToString(std::get<0>(info.param))) + "_Q" + std::to_string(std::get<1>(info.param)) +
@@ -197,8 +235,10 @@ std::string KernelTestName(const ::testing::TestParamInfo<MatcherKernelTest::Par
 
 INSTANTIATE_TEST_SUITE_P(AllKernels, MatcherKernelTest,
                          ::testing::Combine(::testing::ValuesIn(kAllMatcherKernels),
-                                            ::testing::Values<size_t>(kBlockSize, 4 * kBlockSize),
-                                            ::testing::Values<size_t>(kBlockSize, 64 * kBlockSize)),
+                                            // 160 = 128 + 32 gives the tensor core kernel a partial last
+                                            // block (128 queries per block) and a partial last train tile.
+                                            ::testing::Values<size_t>(kBlockSize, 4 * kBlockSize, 5 * kBlockSize),
+                                            ::testing::Values<size_t>(kBlockSize, 5 * kBlockSize, 64 * kBlockSize)),
                          KernelTestName);
 
 class LaunchMatcherValidationTest : public ::testing::TestWithParam<MatcherKernel>
@@ -223,6 +263,27 @@ TEST_P(LaunchMatcherValidationTest, RejectsCountsThatAreNotMultiplesOfBlockSize)
                      std::invalid_argument)
             << "train count " << badCount;
     }
+}
+
+TEST(TensorCoreKernelTest, RejectsMisalignedDescriptorBuffers)
+{
+    if(!IsKernelSupported(MatcherKernel::TensorCore))
+    {
+        GTEST_SKIP() << "TensorCore is not supported on this GPU";
+    }
+
+    DeviceBuffer<uint64_t> descriptors((kBlockSize + 1) * kWordsPerDescriptor);
+    DeviceBuffer<uint32_t> matches(kBlockSize);
+    DeviceBuffer<uint16_t> distances(kBlockSize);
+
+    // One uint64_t in: 8-byte but not 16-byte aligned.
+    const uint64_t* misaligned = descriptors.Data() + 1;
+    EXPECT_THROW(LaunchMatcher(MatcherKernel::TensorCore, misaligned, kBlockSize, descriptors.Data(), kBlockSize,
+                               matches.Data(), distances.Data()),
+                 std::invalid_argument);
+    EXPECT_THROW(LaunchMatcher(MatcherKernel::TensorCore, descriptors.Data(), kBlockSize, misaligned, kBlockSize,
+                               matches.Data(), distances.Data()),
+                 std::invalid_argument);
 }
 
 INSTANTIATE_TEST_SUITE_P(AllKernels, LaunchMatcherValidationTest, ::testing::ValuesIn(kAllMatcherKernels),

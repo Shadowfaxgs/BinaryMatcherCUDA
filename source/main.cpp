@@ -46,9 +46,9 @@ void PrintUsage(const char* programName)
 
 void PrintHeader()
 {
-    std::cout << "| N | Naive (ms) | Shared (ms) | Shared 64-bit (ms) | Shared 64-bit opt. (ms) | OpenCV GPU (ms) "
-                 "| Mismatches naive / shared / 64 / 64 opt. |\n"
-              << "|---|---|---|---|---|---|---|" << std::endl;
+    std::cout << "| N | Naive (ms) | Shared (ms) | Shared 64-bit (ms) | Shared 64-bit opt. (ms) | Tensor core (ms) "
+                 "| OpenCV GPU (ms) | Mismatches naive / shared / 64 / 64 opt. / tensor |\n"
+              << "|---|---|---|---|---|---|---|---|" << std::endl;
 }
 
 void PrintRow(const BenchmarkRow& row)

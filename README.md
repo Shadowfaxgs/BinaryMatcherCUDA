@@ -5,8 +5,18 @@ This projects implements a simple binary descriptor matching (Hamming Distance) 
 Currently, implementation only supports Brute-Force Matching (Nearest Neighbour), but k-Nearest Neighbour matching could
 be implemented easily.  
 
-I have implemented four CUDA kernels. One naive kernel as the base implementation, one where I make use of
-the shared memory, one where I read in descriptors by 64-bit values and one where the global reads are optimized.
+I have implemented five CUDA kernels. One naive kernel as the base implementation, one where I make use of
+the shared memory, one where I read in descriptors by 64-bit values, one where the global reads are optimized,
+and one that uses tensor cores.
+
+The first four kernels compute the Hamming distance with popcount instructions, and profiling shows they are
+limited by popcount throughput. The tensor core kernel instead uses
+`hamming(q, t) = popc(q) + popc(t) - 2 * popc(q & t)`: the 1-bit tensor core instruction
+`mma.sync.m16n8k256 ... .and.popc` computes `popc(q & t)` for 16 queries x 8 train descriptors at once.
+Each warp keeps two tiles of 16 queries in registers, and each block of 8 warps (256 queries) streams the train
+descriptors through shared memory in tiles of 128, double buffered with `cp.async`, computing `popc(t)` once per
+tile.
+It needs a GPU with compute capability 8.0 (Ampere) or newer.
 
 Results are compared with OpenCV CPU version and execution times are compared with OpenCV CUDA version.
 
@@ -15,7 +25,7 @@ Results are compared with OpenCV CPU version and execution times are compared wi
 | Path | Contents |
 |---|---|
 | `source/BinaryMatcher.h` | Public API: `LaunchMatcher`, the `MatcherKernel` enum and descriptor constants |
-| `source/BinaryMatcherKernels.cu` | The four CUDA kernels and `LaunchMatcher` |
+| `source/BinaryMatcherKernels.cu` | The five CUDA kernels and `LaunchMatcher` |
 | `source/CudaUtils.h` | `CUDA_CHECK`, RAII `DeviceBuffer<T>` and `CudaEvent` |
 | `source/CpuMatcher.{h,cpp}` | Brute-force CPU reference matcher used by the tests |
 | `source/Descriptors.{h,cpp}` | Reproducible random descriptor generation |
@@ -35,8 +45,9 @@ ctest --test-dir build
 ```
 
 The tests check every kernel against the CPU reference matcher on random descriptors, on queries planted as
-exact copies of train descriptors, and on ties (which go to the lowest train index). They also check that
-descriptor counts that are not multiples of 32 are rejected.
+exact copies of train descriptors, on ties (which go to the lowest train index), and at the minimum and
+maximum distances (0 and 512). They also check that descriptor counts that are not multiples of 32, and
+descriptor buffers the tensor core kernel cannot load (not 16-byte aligned), are rejected.
 
 ## Usage
 
@@ -62,10 +73,10 @@ Each time is the average of 10 runs after 10 warm-up runs, measured with CUDA ev
 for `matchAsync` only, without downloading the matches or converting them with `matchConvert`.
 To reproduce the descriptors, run `scripts/benchmark.sh --seed 42 build/BinaryMatcherCUDA`.
 
-| N | Naive (ms) | Shared (ms) | Shared 64-bit (ms) | Shared 64-bit opt. (ms) | OpenCV GPU (ms) | Mismatches naive / shared / 64 / 64 opt. |
-|---|---|---|---|---|---|---|
-| 32000 | 42.88 | 18.36 | 17.13 | 16.81 | 101.30 | 0 / 0 / 0 / 0 |
-| 64000 | 169.62 | 70.14 | 66.72 | 65.34 | 407.47 | 0 / 0 / 0 / 0 |
-| 96000 | 320.62 | 151.68 | 142.99 | 141.13 | 932.25 | 0 / 0 / 0 / 0 |
-| 128000 | 605.30 | 273.44 | 259.79 | 249.50 | 1630.08 | 0 / 0 / 0 / 0 |
-| 160000 | 976.21 | 423.09 | 392.31 | 394.33 | 2565.47 | 0 / 0 / 0 / 0 |
+| N | Naive (ms) | Shared (ms) | Shared 64-bit (ms) | Shared 64-bit opt. (ms) | Tensor core (ms) | OpenCV GPU (ms) | Mismatches naive / shared / 64 / 64 opt. / tensor |
+|---|---|---|---|---|---|---|---|
+| 32000 | 42.71 | 18.27 | 17.10 | 16.88 | 1.59 | 102.06 | 0 / 0 / 0 / 0 / 0 |
+| 64000 | 169.86 | 71.02 | 66.89 | 66.75 | 5.74 | 409.29 | 0 / 0 / 0 / 0 / 0 |
+| 96000 | 320.62 | 152.20 | 142.63 | 139.56 | 12.37 | 919.41 | 0 / 0 / 0 / 0 / 0 |
+| 128000 | 599.38 | 269.59 | 256.09 | 250.75 | 22.82 | 1632.03 | 0 / 0 / 0 / 0 / 0 |
+| 160000 | 961.30 | 411.60 | 397.53 | 382.15 | 34.82 | 2551.54 | 0 / 0 / 0 / 0 / 0 |
