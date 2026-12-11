@@ -1,6 +1,5 @@
 cmake_minimum_required(VERSION 3.26 FATAL_ERROR)
 
-set(CMAKE_CUDA_COMPILER /usr/local/cuda-13.3/bin/nvcc)
 set(CMAKE_CUDA_ARCHITECTURES native)
 
 project(BinaryMatcherCUDA CXX CUDA)

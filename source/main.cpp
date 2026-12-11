@@ -3,6 +3,7 @@
 #include <exception>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -28,8 +29,9 @@ constexpr size_t kTimedRuns = 10;
 struct BenchmarkRow
 {
     size_t descriptorCount = 0;
-    std::vector<float> kernelMs;          // one entry per kernel, in kAllMatcherKernels order
-    std::vector<size_t> kernelMismatches; // same order
+    // One entry per kernel, in kAllMatcherKernels order; empty for kernels this GPU cannot run.
+    std::vector<std::optional<float>> kernelMs;
+    std::vector<std::optional<size_t>> kernelMismatches;
     float openCVGpuMs = 0;
 };
 
@@ -54,14 +56,16 @@ void PrintHeader()
 void PrintRow(const BenchmarkRow& row)
 {
     std::cout << std::fixed << std::setprecision(2) << "| " << row.descriptorCount;
-    for(float milliseconds : row.kernelMs)
+    for(const std::optional<float>& milliseconds : row.kernelMs)
     {
-        std::cout << " | " << milliseconds;
+        std::cout << " | ";
+        if(milliseconds) { std::cout << *milliseconds; } else { std::cout << "n/a"; }
     }
     std::cout << " | " << row.openCVGpuMs << " | ";
     for(size_t i = 0; i < row.kernelMismatches.size(); ++i)
     {
-        std::cout << (i == 0 ? "" : " / ") << row.kernelMismatches[i];
+        std::cout << (i == 0 ? "" : " / ");
+        if(row.kernelMismatches[i]) { std::cout << *row.kernelMismatches[i]; } else { std::cout << "n/a"; }
     }
     std::cout << " |" << std::endl;
 }
@@ -141,6 +145,14 @@ BenchmarkRow RunBenchmark(size_t descriptorCount, uint64_t seed)
 
     for(binmatch::MatcherKernel kernel : binmatch::kAllMatcherKernels)
     {
+        if(!binmatch::IsKernelSupported(kernel))
+        {
+            std::cerr << binmatch::ToString(kernel) << " is not supported on this GPU, skipping it" << std::endl;
+            row.kernelMs.emplace_back();
+            row.kernelMismatches.emplace_back();
+            continue;
+        }
+
         deviceMatches.Clear();
         deviceDistances.Clear();
 
