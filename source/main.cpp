@@ -3,6 +3,7 @@
 #include <exception>
 #include <iomanip>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -23,8 +24,6 @@ namespace
 constexpr size_t kDefaultDescriptorCount = 160000;
 constexpr size_t kWarmUpRuns = 10;
 constexpr size_t kTimedRuns = 10;
-constexpr uint64_t kQuerySeed = 36;
-constexpr uint64_t kTrainSeed = 37;
 
 struct BenchmarkRow
 {
@@ -36,10 +35,12 @@ struct BenchmarkRow
 
 void PrintUsage(const char* programName)
 {
-    std::cerr << "Usage: " << programName << " [N]\n"
+    std::cerr << "Usage: " << programName << " [--seed S] [N]\n"
               << "       " << programName << " --header\n"
               << "  N: number of query and train descriptors, a positive multiple of " << binmatch::kBlockSize
               << " (default " << kDefaultDescriptorCount << ")\n"
+              << "  --seed S: seed for the random descriptors, to reproduce an earlier run\n"
+              << "            (default: a random seed, printed to stderr)\n"
               << "  --header: print the table header and exit\n";
 }
 
@@ -65,26 +66,42 @@ void PrintRow(const BenchmarkRow& row)
     std::cout << " |" << std::endl;
 }
 
-// Parses N. Throws std::invalid_argument if it is not a positive multiple of the block size.
-size_t ParseDescriptorCount(const std::string& argument)
+// Parses a whole non-negative decimal number. Throws std::invalid_argument naming `what` otherwise.
+uint64_t ParseUnsigned(const std::string& argument, const std::string& what)
 {
     size_t parsedLength = 0;
-    size_t count = 0;
+    uint64_t value = 0;
     try
     {
-        count = std::stoull(argument, &parsedLength);
+        value = std::stoull(argument, &parsedLength);
     }
     catch(const std::exception&)
     {
         parsedLength = 0;
     }
 
-    if(parsedLength == 0 || parsedLength != argument.size() || argument[0] == '-' ||
-       !binmatch::IsValidDescriptorCount(count))
+    if(parsedLength == 0 || parsedLength != argument.size() || argument[0] == '-' || argument[0] == '+')
+    {
+        throw std::invalid_argument("Invalid " + what + ": " + argument);
+    }
+    return value;
+}
+
+// Parses N. Throws std::invalid_argument if it is not a positive multiple of the block size.
+size_t ParseDescriptorCount(const std::string& argument)
+{
+    const uint64_t count = ParseUnsigned(argument, "N");
+    if(!binmatch::IsValidDescriptorCount(count))
     {
         throw std::invalid_argument("Invalid N: " + argument);
     }
     return count;
+}
+
+uint64_t RandomSeed()
+{
+    std::random_device randomDevice;
+    return (static_cast<uint64_t>(randomDevice()) << 32) | randomDevice();
 }
 
 // Wraps a host descriptor buffer as an N x 64 byte matrix, without copying.
@@ -100,10 +117,15 @@ cv::cuda::GpuMat AsGpuMat(binmatch::DeviceBuffer<uint64_t>& descriptors)
                             static_cast<int>(binmatch::kDescriptorBytes), CV_8U, descriptors.Data());
 }
 
-BenchmarkRow RunBenchmark(size_t descriptorCount)
+BenchmarkRow RunBenchmark(size_t descriptorCount, uint64_t seed)
 {
-    std::vector<uint64_t> queryDescriptors = binmatch::GenerateRandomDescriptors(descriptorCount, kQuerySeed);
-    std::vector<uint64_t> trainDescriptors = binmatch::GenerateRandomDescriptors(descriptorCount, kTrainSeed);
+    // Derive independent query and train seeds from the one seed, so a single number reproduces the run.
+    std::mt19937_64 seedGenerator(seed);
+    const uint64_t querySeed = seedGenerator();
+    const uint64_t trainSeed = seedGenerator();
+
+    std::vector<uint64_t> queryDescriptors = binmatch::GenerateRandomDescriptors(descriptorCount, querySeed);
+    std::vector<uint64_t> trainDescriptors = binmatch::GenerateRandomDescriptors(descriptorCount, trainSeed);
 
     binmatch::DeviceBuffer<uint64_t> deviceQuery(queryDescriptors);
     binmatch::DeviceBuffer<uint64_t> deviceTrain(trainDescriptors);
@@ -158,37 +180,57 @@ BenchmarkRow RunBenchmark(size_t descriptorCount)
 
 int main(int argc, char** argv)
 {
-    if(argc > 2)
+    size_t descriptorCount = kDefaultDescriptorCount;
+    bool hasDescriptorCount = false;
+    uint64_t seed = 0;
+    bool hasSeed = false;
+
+    try
     {
+        for(int i = 1; i < argc; ++i)
+        {
+            const std::string argument = argv[i];
+            if(argument == "--header" && argc == 2)
+            {
+                PrintHeader();
+                return 0;
+            }
+            else if(argument == "--seed" && !hasSeed)
+            {
+                if(i + 1 >= argc)
+                {
+                    throw std::invalid_argument("--seed needs a value");
+                }
+                seed = ParseUnsigned(argv[++i], "seed");
+                hasSeed = true;
+            }
+            else if(!hasDescriptorCount && (argument.empty() || argument[0] != '-'))
+            {
+                descriptorCount = ParseDescriptorCount(argument);
+                hasDescriptorCount = true;
+            }
+            else
+            {
+                throw std::invalid_argument("Unexpected argument: " + argument);
+            }
+        }
+    }
+    catch(const std::invalid_argument& error)
+    {
+        std::cerr << error.what() << "\n";
         PrintUsage(argv[0]);
         return 1;
     }
 
-    size_t descriptorCount = kDefaultDescriptorCount;
-    if(argc == 2)
+    if(!hasSeed)
     {
-        const std::string argument = argv[1];
-        if(argument == "--header")
-        {
-            PrintHeader();
-            return 0;
-        }
-
-        try
-        {
-            descriptorCount = ParseDescriptorCount(argument);
-        }
-        catch(const std::invalid_argument& error)
-        {
-            std::cerr << error.what() << "\n";
-            PrintUsage(argv[0]);
-            return 1;
-        }
+        seed = RandomSeed();
     }
+    std::cerr << "N = " << descriptorCount << ", seed = " << seed << std::endl;
 
     try
     {
-        PrintRow(RunBenchmark(descriptorCount));
+        PrintRow(RunBenchmark(descriptorCount, seed));
     }
     catch(const std::exception& error)
     {
