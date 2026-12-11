@@ -1,6 +1,5 @@
 #include <stdint.h>
 #include <limits>
-#include <chrono>
 #include <iostream>
 #include <iomanip>
 
@@ -9,15 +8,21 @@
 #include <vector>
 
 #include <opencv2/opencv.hpp>
-#include <opencv2/cudafeatures2d.hpp>
+#include <opencv5/opencv2/cudafeatures2d.hpp>
+#include <opencv2/core/cuda.hpp>
 
 #include "cuda_runtime.h"
 #include "device_launch_parameters.h"
 
-#define BLOCK_SIZE 32
+static constexpr size_t BLOCK_SIZE = 32;
+static constexpr size_t WORDS_IN_DESCRIPTOR = 8;
+static constexpr size_t SH_MEM_NUM_BLKS_32_BITS = 16;
+static constexpr size_t SH_MEM_NUM_BLKS_64_BITS = 8;
 
-__global__ void BinaryMatcherNaive(  const uint64_t* __restrict__ queryDescriptors, const uint64_t* __restrict__ trainDescriptors, const size_t numberOfQueryDescriptors,
-                                const size_t numberOfTrainDescriptors, uint32_t* __restrict__ matches, uint16_t* __restrict__ distances)
+__global__ void BinaryMatcherNaive(
+    const uint64_t* __restrict__ queryDescriptors, const uint64_t* __restrict__ trainDescriptors,
+    const size_t numberOfQueryDescriptors, const size_t numberOfTrainDescriptors,
+    uint32_t* __restrict__ matches, uint16_t* __restrict__ distances)
 {
     int threadId = blockDim.x * blockIdx.x + threadIdx.x;
 
@@ -31,14 +36,13 @@ __global__ void BinaryMatcherNaive(  const uint64_t* __restrict__ queryDescripto
         {
             distance = 0;
 
-            distance =  __popcll(queryDescriptors[threadId * 8]     ^ trainDescriptors[i * 8]    );
-            distance += __popcll(queryDescriptors[threadId * 8 + 1] ^ trainDescriptors[i * 8 + 1]);
-            distance += __popcll(queryDescriptors[threadId * 8 + 2] ^ trainDescriptors[i * 8 + 2]);
-            distance += __popcll(queryDescriptors[threadId * 8 + 3] ^ trainDescriptors[i * 8 + 3]);
-            distance += __popcll(queryDescriptors[threadId * 8 + 4] ^ trainDescriptors[i * 8 + 4]);
-            distance += __popcll(queryDescriptors[threadId * 8 + 5] ^ trainDescriptors[i * 8 + 5]);
-            distance += __popcll(queryDescriptors[threadId * 8 + 6] ^ trainDescriptors[i * 8 + 6]);
-            distance += __popcll(queryDescriptors[threadId * 8 + 7] ^ trainDescriptors[i * 8 + 7]);
+#pragma unroll WORDS_IN_DESCRIPTOR
+            for (size_t j = 0; j < WORDS_IN_DESCRIPTOR; j++)
+            {
+                distance += __popcll(
+                    queryDescriptors[threadId * WORDS_IN_DESCRIPTOR + j] ^
+                    trainDescriptors[i * WORDS_IN_DESCRIPTOR + j]);
+            }
         
             if(distance < minDistance)
             {
@@ -52,10 +56,12 @@ __global__ void BinaryMatcherNaive(  const uint64_t* __restrict__ queryDescripto
     }
 }
 
-__global__ void BinaryMatcherWithSharedMem(  const  uint32_t * __restrict__ queryDescriptors, const uint32_t * __restrict__ trainDescriptors, const size_t numberOfQueryDescriptors,
-                                const size_t numberOfTrainDescriptors, uint32_t * __restrict__ matches,  uint16_t* __restrict__ distances)
+__global__ void BinaryMatcherWithSharedMem(
+    const  uint32_t * __restrict__ queryDescriptors, const uint32_t * __restrict__ trainDescriptors,
+    const size_t numberOfQueryDescriptors, const size_t numberOfTrainDescriptors,
+    uint32_t * __restrict__ matches,  uint16_t* __restrict__ distances)
 {
-    __shared__ uint32_t trainDescriptorsShared[16 * BLOCK_SIZE];
+    __shared__ uint32_t trainDescriptorsShared[SH_MEM_NUM_BLKS_32_BITS * BLOCK_SIZE];
     
     int threadId = blockDim.x * blockIdx.x + threadIdx.x;
 
@@ -67,22 +73,12 @@ __global__ void BinaryMatcherWithSharedMem(  const  uint32_t * __restrict__ quer
 
         for(size_t i = 0; i < numberOfTrainDescriptors; i += BLOCK_SIZE)
         {
-            trainDescriptorsShared[threadIdx.x * 16]      = trainDescriptors[(i + threadIdx.x) * 16];
-            trainDescriptorsShared[threadIdx.x * 16 + 1 ] = trainDescriptors[(i + threadIdx.x) * 16 + 1 ];
-            trainDescriptorsShared[threadIdx.x * 16 + 2 ] = trainDescriptors[(i + threadIdx.x) * 16 + 2 ];
-            trainDescriptorsShared[threadIdx.x * 16 + 3 ] = trainDescriptors[(i + threadIdx.x) * 16 + 3 ];
-            trainDescriptorsShared[threadIdx.x * 16 + 4 ] = trainDescriptors[(i + threadIdx.x) * 16 + 4 ];
-            trainDescriptorsShared[threadIdx.x * 16 + 5 ] = trainDescriptors[(i + threadIdx.x) * 16 + 5 ];
-            trainDescriptorsShared[threadIdx.x * 16 + 6 ] = trainDescriptors[(i + threadIdx.x) * 16 + 6 ];
-            trainDescriptorsShared[threadIdx.x * 16 + 7 ] = trainDescriptors[(i + threadIdx.x) * 16 + 7 ];
-            trainDescriptorsShared[threadIdx.x * 16 + 8 ] = trainDescriptors[(i + threadIdx.x) * 16 + 8 ];
-            trainDescriptorsShared[threadIdx.x * 16 + 9 ] = trainDescriptors[(i + threadIdx.x) * 16 + 9 ];
-            trainDescriptorsShared[threadIdx.x * 16 + 10] = trainDescriptors[(i + threadIdx.x) * 16 + 10];
-            trainDescriptorsShared[threadIdx.x * 16 + 11] = trainDescriptors[(i + threadIdx.x) * 16 + 11];
-            trainDescriptorsShared[threadIdx.x * 16 + 12] = trainDescriptors[(i + threadIdx.x) * 16 + 12];
-            trainDescriptorsShared[threadIdx.x * 16 + 13] = trainDescriptors[(i + threadIdx.x) * 16 + 13];
-            trainDescriptorsShared[threadIdx.x * 16 + 14] = trainDescriptors[(i + threadIdx.x) * 16 + 14];
-            trainDescriptorsShared[threadIdx.x * 16 + 15] = trainDescriptors[(i + threadIdx.x) * 16 + 15];
+#pragma unroll SH_MEM_NUM_BLKS_32_BITS
+            for(size_t j = 0; j < SH_MEM_NUM_BLKS_32_BITS; j++)
+            {
+                trainDescriptorsShared[threadIdx.x * SH_MEM_NUM_BLKS_32_BITS + j] = trainDescriptors[
+                    (i + threadIdx.x) * SH_MEM_NUM_BLKS_32_BITS + j];
+            }
 
             __syncthreads();
 
@@ -90,22 +86,13 @@ __global__ void BinaryMatcherWithSharedMem(  const  uint32_t * __restrict__ quer
             {
                 distance = 0;
 
-                distance =  __popc(queryDescriptors[threadId * 16]      ^ trainDescriptorsShared[j * 16]);
-                distance += __popc(queryDescriptors[threadId * 16 + 1 ] ^ trainDescriptorsShared[j * 16 + 1 ]);
-                distance += __popc(queryDescriptors[threadId * 16 + 2 ] ^ trainDescriptorsShared[j * 16 + 2 ]);
-                distance += __popc(queryDescriptors[threadId * 16 + 3 ] ^ trainDescriptorsShared[j * 16 + 3 ]);
-                distance += __popc(queryDescriptors[threadId * 16 + 4 ] ^ trainDescriptorsShared[j * 16 + 4 ]);
-                distance += __popc(queryDescriptors[threadId * 16 + 5 ] ^ trainDescriptorsShared[j * 16 + 5 ]);
-                distance += __popc(queryDescriptors[threadId * 16 + 6 ] ^ trainDescriptorsShared[j * 16 + 6 ]);
-                distance += __popc(queryDescriptors[threadId * 16 + 7 ] ^ trainDescriptorsShared[j * 16 + 7 ]);
-                distance += __popc(queryDescriptors[threadId * 16 + 8 ] ^ trainDescriptorsShared[j * 16 + 8 ]);
-                distance += __popc(queryDescriptors[threadId * 16 + 9 ] ^ trainDescriptorsShared[j * 16 + 9 ]);
-                distance += __popc(queryDescriptors[threadId * 16 + 10] ^ trainDescriptorsShared[j * 16 + 10]);
-                distance += __popc(queryDescriptors[threadId * 16 + 11] ^ trainDescriptorsShared[j * 16 + 11]);
-                distance += __popc(queryDescriptors[threadId * 16 + 12] ^ trainDescriptorsShared[j * 16 + 12]);
-                distance += __popc(queryDescriptors[threadId * 16 + 13] ^ trainDescriptorsShared[j * 16 + 13]);
-                distance += __popc(queryDescriptors[threadId * 16 + 14] ^ trainDescriptorsShared[j * 16 + 14]);
-                distance += __popc(queryDescriptors[threadId * 16 + 15] ^ trainDescriptorsShared[j * 16 + 15]);
+#pragma unroll SH_MEM_NUM_BLKS_32_BITS
+                for(size_t k = 0; k < SH_MEM_NUM_BLKS_32_BITS; k++)
+                {
+                    distance += __popc(
+                        queryDescriptors[threadId * SH_MEM_NUM_BLKS_32_BITS + k] ^
+                        trainDescriptorsShared[j * SH_MEM_NUM_BLKS_32_BITS + k]);
+                }
 
                 if(distance < minDistance)
                 {
@@ -120,10 +107,12 @@ __global__ void BinaryMatcherWithSharedMem(  const  uint32_t * __restrict__ quer
     }
 }
 
-__global__ void BinaryMatcherWithSharedMem64Bit(  const uint64_t* __restrict__ queryDescriptors, const uint64_t* __restrict__ trainDescriptors, const size_t numberOfQueryDescriptors,
-                                const size_t numberOfTrainDescriptors, uint32_t* __restrict__ matches, uint16_t* __restrict__ distances)
+__global__ void BinaryMatcherWithSharedMem64Bit(
+    const uint64_t* __restrict__ queryDescriptors, const uint64_t* __restrict__ trainDescriptors,
+    const size_t numberOfQueryDescriptors, const size_t numberOfTrainDescriptors,
+    uint32_t* __restrict__ matches, uint16_t* __restrict__ distances)
 {
-    __shared__ uint64_t trainDescriptorsShared[8 * BLOCK_SIZE];
+    __shared__ uint64_t trainDescriptorsShared [SH_MEM_NUM_BLKS_64_BITS * BLOCK_SIZE];
     
     int threadId = blockDim.x * blockIdx.x + threadIdx.x;
 
@@ -135,14 +124,12 @@ __global__ void BinaryMatcherWithSharedMem64Bit(  const uint64_t* __restrict__ q
 
         for(size_t i = 0; i < numberOfTrainDescriptors; i += BLOCK_SIZE)
         {
-            trainDescriptorsShared[threadIdx.x * 8]      = trainDescriptors[(i + threadIdx.x) * 8];
-            trainDescriptorsShared[threadIdx.x * 8 + 1 ] = trainDescriptors[(i + threadIdx.x) * 8 + 1 ];
-            trainDescriptorsShared[threadIdx.x * 8 + 2 ] = trainDescriptors[(i + threadIdx.x) * 8 + 2 ];
-            trainDescriptorsShared[threadIdx.x * 8 + 3 ] = trainDescriptors[(i + threadIdx.x) * 8 + 3 ];
-            trainDescriptorsShared[threadIdx.x * 8 + 4 ] = trainDescriptors[(i + threadIdx.x) * 8 + 4 ];
-            trainDescriptorsShared[threadIdx.x * 8 + 5 ] = trainDescriptors[(i + threadIdx.x) * 8 + 5 ];
-            trainDescriptorsShared[threadIdx.x * 8 + 6 ] = trainDescriptors[(i + threadIdx.x) * 8 + 6 ];
-            trainDescriptorsShared[threadIdx.x * 8 + 7 ] = trainDescriptors[(i + threadIdx.x) * 8 + 7 ];
+#pragma unroll SH_MEM_NUM_BLKS_64_BITS
+            for(size_t j = 0; j < SH_MEM_NUM_BLKS_64_BITS; j++)
+            {
+                trainDescriptorsShared[threadIdx.x * SH_MEM_NUM_BLKS_64_BITS + j] = trainDescriptors[
+                    (i + threadIdx.x) * SH_MEM_NUM_BLKS_64_BITS + j];
+            }
 
             __syncthreads();
 
@@ -150,14 +137,13 @@ __global__ void BinaryMatcherWithSharedMem64Bit(  const uint64_t* __restrict__ q
             {
                 distance = 0;
 
-                distance =  __popcll(queryDescriptors[threadId * 8]      ^ trainDescriptorsShared[j * 8]);
-                distance += __popcll(queryDescriptors[threadId * 8 + 1 ] ^ trainDescriptorsShared[j * 8 + 1 ]);
-                distance += __popcll(queryDescriptors[threadId * 8 + 2 ] ^ trainDescriptorsShared[j * 8 + 2 ]);
-                distance += __popcll(queryDescriptors[threadId * 8 + 3 ] ^ trainDescriptorsShared[j * 8 + 3 ]);
-                distance += __popcll(queryDescriptors[threadId * 8 + 4 ] ^ trainDescriptorsShared[j * 8 + 4 ]);
-                distance += __popcll(queryDescriptors[threadId * 8 + 5 ] ^ trainDescriptorsShared[j * 8 + 5 ]);
-                distance += __popcll(queryDescriptors[threadId * 8 + 6 ] ^ trainDescriptorsShared[j * 8 + 6 ]);
-                distance += __popcll(queryDescriptors[threadId * 8 + 7 ] ^ trainDescriptorsShared[j * 8 + 7 ]);
+#pragma unroll SH_MEM_NUM_BLKS_64_BITS
+                for (size_t k = 0; k < SH_MEM_NUM_BLKS_64_BITS; k++)
+                {
+                    distance += __popcll(
+                        queryDescriptors[threadId * SH_MEM_NUM_BLKS_64_BITS + k] ^
+                        trainDescriptorsShared[j * SH_MEM_NUM_BLKS_64_BITS + k]);
+                }
 
                 if(distance < minDistance)
                 {
@@ -172,10 +158,12 @@ __global__ void BinaryMatcherWithSharedMem64Bit(  const uint64_t* __restrict__ q
     }
 }
 
-__global__ void BinaryMatcherWithSharedMem64BitOptimized(  const uint64_t* __restrict__ queryDescriptors, const uint64_t* __restrict__ trainDescriptors, const size_t numberOfQueryDescriptors,
-                                const size_t numberOfTrainDescriptors, uint32_t* __restrict__ matches, uint16_t* __restrict__ distances)
+__global__ void BinaryMatcherWithSharedMem64BitOptimized(
+    const uint64_t* __restrict__ queryDescriptors, const uint64_t* __restrict__ trainDescriptors,
+    const size_t numberOfQueryDescriptors, const size_t numberOfTrainDescriptors,
+    uint32_t* __restrict__ matches, uint16_t* __restrict__ distances)
 {   
-    __shared__ uint64_t trainDescriptorsShared[8 * BLOCK_SIZE];
+    __shared__ uint64_t trainDescriptorsShared[SH_MEM_NUM_BLKS_64_BITS * BLOCK_SIZE];
     
     int threadId = blockDim.x * blockIdx.x + threadIdx.x;
 
@@ -189,14 +177,12 @@ __global__ void BinaryMatcherWithSharedMem64BitOptimized(  const uint64_t* __res
         {
             __syncthreads();
 
-            trainDescriptorsShared[threadIdx.x + BLOCK_SIZE * 0] = trainDescriptors[i * 8 + threadIdx.x + BLOCK_SIZE * 0];
-            trainDescriptorsShared[threadIdx.x + BLOCK_SIZE * 1] = trainDescriptors[i * 8 + threadIdx.x + BLOCK_SIZE * 1];
-            trainDescriptorsShared[threadIdx.x + BLOCK_SIZE * 2] = trainDescriptors[i * 8 + threadIdx.x + BLOCK_SIZE * 2];
-            trainDescriptorsShared[threadIdx.x + BLOCK_SIZE * 3] = trainDescriptors[i * 8 + threadIdx.x + BLOCK_SIZE * 3];
-            trainDescriptorsShared[threadIdx.x + BLOCK_SIZE * 4] = trainDescriptors[i * 8 + threadIdx.x + BLOCK_SIZE * 4];
-            trainDescriptorsShared[threadIdx.x + BLOCK_SIZE * 5] = trainDescriptors[i * 8 + threadIdx.x + BLOCK_SIZE * 5];
-            trainDescriptorsShared[threadIdx.x + BLOCK_SIZE * 6] = trainDescriptors[i * 8 + threadIdx.x + BLOCK_SIZE * 6];
-            trainDescriptorsShared[threadIdx.x + BLOCK_SIZE * 7] = trainDescriptors[i * 8 + threadIdx.x + BLOCK_SIZE * 7];
+#pragma unroll SH_MEM_NUM_BLKS_64_BITS
+            for (size_t j = 0; j < SH_MEM_NUM_BLKS_64_BITS; j++)
+            {
+                trainDescriptorsShared[threadIdx.x + BLOCK_SIZE * j] = trainDescriptors[
+                    i * SH_MEM_NUM_BLKS_64_BITS + threadIdx.x + BLOCK_SIZE * j];
+            }
 
             __syncthreads();
 
@@ -204,14 +190,13 @@ __global__ void BinaryMatcherWithSharedMem64BitOptimized(  const uint64_t* __res
             {
                 distance = 0;
 
-                distance =  __popcll(queryDescriptors[threadId * 8]      ^ trainDescriptorsShared[j * 8]);
-                distance += __popcll(queryDescriptors[threadId * 8 + 1 ] ^ trainDescriptorsShared[j * 8 + 1 ]);
-                distance += __popcll(queryDescriptors[threadId * 8 + 2 ] ^ trainDescriptorsShared[j * 8 + 2 ]);
-                distance += __popcll(queryDescriptors[threadId * 8 + 3 ] ^ trainDescriptorsShared[j * 8 + 3 ]);
-                distance += __popcll(queryDescriptors[threadId * 8 + 4 ] ^ trainDescriptorsShared[j * 8 + 4 ]);
-                distance += __popcll(queryDescriptors[threadId * 8 + 5 ] ^ trainDescriptorsShared[j * 8 + 5 ]);
-                distance += __popcll(queryDescriptors[threadId * 8 + 6 ] ^ trainDescriptorsShared[j * 8 + 6 ]);
-                distance += __popcll(queryDescriptors[threadId * 8 + 7 ] ^ trainDescriptorsShared[j * 8 + 7 ]);
+#pragma unroll SH_MEM_NUM_BLKS_64_BITS
+                for (size_t k = 0; k < SH_MEM_NUM_BLKS_64_BITS; k++)
+                {
+                    distance += __popcll(
+                        queryDescriptors[threadId * SH_MEM_NUM_BLKS_64_BITS + k] ^
+                        trainDescriptorsShared[j * SH_MEM_NUM_BLKS_64_BITS + k]);
+                }
 
                 if(distance < minDistance)
                 {
@@ -277,12 +262,20 @@ int main()
     cudaEventCreate(&stop);
     float milliseconds = 0;
 
-    cudaEventRecord(start);
-
     // Run the naive kernel
+    // Warm-up
     for(size_t i = 0; i < numberOfRuns; i++)
     {
         BinaryMatcherNaive<<<(countOfQueryDescriptors/BLOCK_SIZE) + 1, BLOCK_SIZE>>> (deviceQueryDescriptors, deviceTrainDescriptors, countOfQueryDescriptors, countOfTrainDescriptors, deviceMatches, deviceDistances);
+        cudaDeviceSynchronize();
+    }
+
+    cudaEventRecord(start);
+
+    for(size_t i = 0; i < numberOfRuns; i++)
+    {
+        BinaryMatcherNaive<<<(countOfQueryDescriptors/BLOCK_SIZE) + 1, BLOCK_SIZE>>> (deviceQueryDescriptors, deviceTrainDescriptors, countOfQueryDescriptors, countOfTrainDescriptors, deviceMatches, deviceDistances);
+        cudaDeviceSynchronize();
     }
 
     cudaEventRecord(stop);
@@ -391,23 +384,31 @@ int main()
     cv::Mat trainMat(countOfTrainDescriptors, sizeOfOneDescriptor, CV_8U, trainDescriptors);
     std::vector<cv::DMatch> openCVGPUMatches;
     std::vector<cv::DMatch> openCVCPUMatches;
+    cv::cuda::GpuMat openCVGPUMatchesDevice;
 
     // Warm-up
     for(size_t i = 0; i < numberOfRuns; i++)
     {
-        openCVGPUMatcher->match(queryGPUMat, trainGPUMat, openCVGPUMatches);
+        openCVGPUMatcher->matchAsync(queryGPUMat, trainGPUMat, openCVGPUMatchesDevice);
+        cudaDeviceSynchronize();
     }
 
-    std::chrono::high_resolution_clock::time_point startTime = std::chrono::high_resolution_clock::now();
+    cudaEventRecord(start);
 
     for(size_t i = 0; i < numberOfRuns; i++)
     {
-        openCVGPUMatcher->match(queryGPUMat, trainGPUMat, openCVGPUMatches);
+        openCVGPUMatcher->matchAsync(queryGPUMat, trainGPUMat, openCVGPUMatchesDevice);
+        cudaDeviceSynchronize();
     }
 
-    std::chrono::high_resolution_clock::time_point endTime = std::chrono::high_resolution_clock::now();
-    double sec = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(endTime - startTime).count()) * 1e-9 / static_cast<double>(numberOfRuns);
-	std::cout << "openCVMatcher ran in  "  << sec * 1e3 << " ms" << std::endl;
+    cudaEventRecord(stop);
+    cudaEventSynchronize(stop);
+    milliseconds = 0;
+    cudaEventElapsedTime(&milliseconds, start, stop);
+
+    std::cout << "Time to run OpenCV GPU matcher (matchAsync) : " << std::setprecision(10) << milliseconds / numberOfRuns << " ms" << std::endl;
+
+    openCVGPUMatcher->matchConvert(openCVGPUMatchesDevice, openCVGPUMatches);
 
     openCVMatcher->match(queryMat, trainMat, openCVCPUMatches);
 
