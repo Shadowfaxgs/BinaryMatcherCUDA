@@ -10,6 +10,34 @@ the shared memory, one where I read in descriptors by 64-bit values and one wher
 
 Results are compared with OpenCV CPU version and execution times are compared with OpenCV CUDA version.
 
+## Layout
+
+| Path | Contents |
+|---|---|
+| `source/BinaryMatcher.h` | Public API: `LaunchMatcher`, the `MatcherKernel` enum and descriptor constants |
+| `source/BinaryMatcherKernels.cu` | The four CUDA kernels and `LaunchMatcher` |
+| `source/CudaUtils.h` | `CUDA_CHECK`, RAII `DeviceBuffer<T>` and `CudaEvent` |
+| `source/CpuMatcher.{h,cpp}` | Brute-force CPU reference matcher used by the tests |
+| `source/Descriptors.{h,cpp}` | Reproducible random descriptor generation |
+| `source/Benchmark.{h,cpp}` | Warm-up and CUDA-event timing |
+| `source/main.cpp` | Benchmark executable, compares against OpenCV |
+| `tests/BinaryMatcherTests.cpp` | GoogleTest suite |
+| `scripts/benchmark.sh` | Runs the benchmark for several N |
+
+## Build and test
+
+Requires the CUDA toolkit, OpenCV with CUDA modules and GoogleTest.
+
+```
+cmake -S . -B build
+cmake --build build
+ctest --test-dir build
+```
+
+The tests check every kernel against the CPU reference matcher on random descriptors, on queries planted as
+exact copies of train descriptors, and on ties (which go to the lowest train index). They also check that
+descriptor counts that are not multiples of 32 are rejected.
+
 ## Usage
 
 ```
@@ -32,8 +60,8 @@ for `matchAsync` only, without downloading the matches or converting them with `
 
 | N | Naive (ms) | Shared (ms) | Shared 64-bit (ms) | Shared 64-bit opt. (ms) | OpenCV GPU (ms) | Mismatches naive / shared / 64 / 64 opt. |
 |---|---|---|---|---|---|---|
-| 32000 | 43.31 | 26.02 | 20.48 | 16.66 | 101.54 | 0 / 0 / 0 / 0 |
-| 64000 | 169.11 | 92.62 | 71.69 | 64.96 | 408.58 | 0 / 0 / 0 / 0 |
-| 96000 | 320.49 | 200.62 | 154.07 | 138.74 | 955.02 | 0 / 0 / 0 / 0 |
-| 128000 | 598.59 | 359.31 | 278.46 | 248.68 | 1659.30 | 0 / 0 / 0 / 0 |
-| 160000 | 975.70 | 560.91 | 445.65 | 384.26 | 2566.10 | 0 / 0 / 0 / 0 |
+| 32000 | 42.72 | 18.42 | 17.10 | 17.04 | 102.56 | 0 / 0 / 0 / 0 |
+| 64000 | 170.21 | 70.80 | 66.53 | 66.65 | 408.92 | 0 / 0 / 0 / 0 |
+| 96000 | 320.08 | 151.29 | 145.52 | 141.12 | 953.04 | 0 / 0 / 0 / 0 |
+| 128000 | 621.23 | 281.15 | 267.08 | 280.85 | 1659.79 | 0 / 0 / 0 / 0 |
+| 160000 | 969.54 | 412.02 | 393.23 | 382.21 | 2556.24 | 0 / 0 / 0 / 0 |
